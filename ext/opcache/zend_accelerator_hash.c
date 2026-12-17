@@ -33,7 +33,7 @@ void zend_accel_hash_clean(zend_accel_hash *accel_hash)
 {
 	accel_hash->num_entries = 0;
 	accel_hash->num_direct_entries = 0;
-	memset(accel_hash->hash_table, 0, sizeof(zend_accel_hash_entry *)*accel_hash->max_num_entries);
+	memset(accel_hash->hash_table, 0, sizeof(*accel_hash->hash_table)*accel_hash->max_num_entries);
 }
 
 void zend_accel_hash_init(zend_accel_hash *accel_hash, zend_uint hash_size)
@@ -52,7 +52,7 @@ void zend_accel_hash_init(zend_accel_hash *accel_hash, zend_uint hash_size)
 	accel_hash->max_num_entries = hash_size;
 
 	/* set up hash pointers table */
-	accel_hash->hash_table = zend_shared_alloc(sizeof(zend_accel_hash_entry *)*accel_hash->max_num_entries);
+	accel_hash->hash_table = zend_shared_alloc(sizeof(*accel_hash->hash_table)*accel_hash->max_num_entries);
 	if (!accel_hash->hash_table) {
 		zend_accel_error(ACCEL_LOG_FATAL, "Insufficient shared memory!");
 		return;
@@ -64,7 +64,7 @@ void zend_accel_hash_init(zend_accel_hash *accel_hash, zend_uint hash_size)
 		zend_accel_error(ACCEL_LOG_FATAL, "Insufficient shared memory!");
 		return;
 	}
-	memset(accel_hash->hash_table, 0, sizeof(zend_accel_hash_entry *)*accel_hash->max_num_entries);
+	memset(accel_hash->hash_table, 0, sizeof(*accel_hash->hash_table)*accel_hash->max_num_entries);
 }
 
 /* Returns NULL if hash is full
@@ -81,10 +81,14 @@ zend_accel_hash_entry* zend_accel_hash_update(zend_accel_hash *accel_hash, char 
 	TSRMLS_FETCH();
 #endif
 
+	ZEND_ASSERT(data != NULL);
+	/* Direct data never points into hash_entries, indirect data always does */
+	ZEND_ASSERT(zend_accel_hash_is_indirect(accel_hash, (zend_uintptr_t)data) == (indirect != 0));
 	if (indirect) {
+		zend_uintptr_t target;
 		indirect_bucket = (zend_accel_hash_entry*)data;
-		while (indirect_bucket->indirect) {
-			indirect_bucket = (zend_accel_hash_entry*)indirect_bucket->data;
+		while (zend_accel_hash_is_indirect(accel_hash, target = zend_accel_hash_load_data(indirect_bucket))) {
+			indirect_bucket = (zend_accel_hash_entry*)target;
 		}
 	}
 
@@ -95,26 +99,29 @@ zend_accel_hash_entry* zend_accel_hash_update(zend_accel_hash *accel_hash, char 
 	index = hash_value % accel_hash->max_num_entries;
 
 	/* try to see if the element already exists in the hash */
-	entry = accel_hash->hash_table[index];
+	entry = zend_accel_hash_load_entry(&accel_hash->hash_table[index]);
 	while (entry) {
 		if (entry->hash_value == hash_value
 			&& entry->key_length == key_length
 			&& !memcmp(entry->key, key, key_length)) {
+			zend_uintptr_t old_data = zend_accel_hash_load_data(entry);
 
-			if (entry->indirect) {
-				if (indirect_bucket) {
-					entry->data = indirect_bucket;
-				} else {
-					((zend_accel_hash_entry*)entry->data)->data = data;
+			if (indirect_bucket) {
+				/* The target was resolved under the writer lock. Do not create
+				 * a self-reference when an existing alias resolves back to us. */
+				if (indirect_bucket != entry) {
+					if (!zend_accel_hash_is_indirect(accel_hash, old_data)) {
+						accel_hash->num_direct_entries--;
+					}
+					zend_accel_hash_store_data(entry, (zend_uintptr_t)indirect_bucket);
 				}
 			} else {
-				if (indirect_bucket) {
-					accel_hash->num_direct_entries--;
-					entry->data = indirect_bucket;
-					entry->indirect = 1;
-				} else {
-					entry->data = data;
+				zend_accel_hash_entry *target = entry;
+				while (zend_accel_hash_is_indirect(accel_hash, old_data)) {
+					target = (zend_accel_hash_entry*)old_data;
+					old_data = zend_accel_hash_load_data(target);
 				}
+				zend_accel_hash_store_data(target, (zend_uintptr_t)data);
 			}
 			return entry;
 		}
@@ -128,19 +135,51 @@ zend_accel_hash_entry* zend_accel_hash_update(zend_accel_hash *accel_hash, char 
 
 	entry = &accel_hash->hash_entries[accel_hash->num_entries++];
 	if (indirect) {
-		entry->data = indirect_bucket;
-		entry->indirect = 1;
+		entry->data = (zend_uintptr_t)indirect_bucket;
 	} else {
 		accel_hash->num_direct_entries++;
-		entry->data = data;
-		entry->indirect = 0;
+		entry->data = (zend_uintptr_t)data;
 	}
 	entry->hash_value = hash_value;
 	entry->key = key;
 	entry->key_length = key_length;
-	entry->next = accel_hash->hash_table[index];
-	accel_hash->hash_table[index] = entry;
+	entry->next = zend_accel_hash_load_entry(&accel_hash->hash_table[index]);
+	/* Publish only after both the entry and its referenced data are ready. */
+	zend_accel_hash_store_entry(&accel_hash->hash_table[index], entry);
 	return entry;
+}
+
+static zend_always_inline void* zend_accel_hash_find_ex(zend_accel_hash *accel_hash, char *key, zend_uint key_length, int data)
+{
+	zend_ulong hash_value;
+	zend_ulong index;
+	zend_accel_hash_entry *entry;
+#ifndef ZEND_WIN32
+	TSRMLS_FETCH();
+#endif
+
+	hash_value = zend_inline_hash_func(key, key_length);
+#ifndef ZEND_WIN32
+	hash_value ^= ZCG(root_hash);
+#endif
+	index = hash_value % accel_hash->max_num_entries;
+
+	entry = zend_accel_hash_load_entry(&accel_hash->hash_table[index]);
+	while (entry) {
+		if (entry->hash_value == hash_value
+			&& entry->key_length == key_length
+			&& !memcmp(entry->key, key, key_length)) {
+			zend_uintptr_t value;
+			/* Follow the whole chain: the target of an indirect entry can
+			 * itself become indirect later. */
+			while (zend_accel_hash_is_indirect(accel_hash, value = zend_accel_hash_load_data(entry))) {
+				entry = (zend_accel_hash_entry*)value;
+			}
+			return data ? (void *)value : (void *)entry;
+		}
+		entry = entry->next;
+	}
+	return NULL;
 }
 
 /* Returns the data associated with key on success
@@ -148,33 +187,7 @@ zend_accel_hash_entry* zend_accel_hash_update(zend_accel_hash *accel_hash, char 
  */
 void* zend_accel_hash_find(zend_accel_hash *accel_hash, char *key, zend_uint key_length)
 {
-	zend_ulong hash_value;
-	zend_ulong index;
-	zend_accel_hash_entry *entry;
-#ifndef ZEND_WIN32
-	TSRMLS_FETCH();
-#endif
-
-	hash_value = zend_inline_hash_func(key, key_length);
-#ifndef ZEND_WIN32
-	hash_value ^= ZCG(root_hash);
-#endif
-	index = hash_value % accel_hash->max_num_entries;
-
-	entry = accel_hash->hash_table[index];
-	while (entry) {
-		if (entry->hash_value == hash_value
-			&& entry->key_length == key_length
-			&& !memcmp(entry->key, key, key_length)) {
-			if (entry->indirect) {
-				return ((zend_accel_hash_entry *) entry->data)->data;
-			} else {
-				return entry->data;
-			}
-		}
-		entry = entry->next;
-	}
-	return NULL;
+	return zend_accel_hash_find_ex(accel_hash, key, key_length, 1);
 }
 
 /* Returns the hash entry associated with key on success
@@ -182,67 +195,5 @@ void* zend_accel_hash_find(zend_accel_hash *accel_hash, char *key, zend_uint key
  */
 zend_accel_hash_entry* zend_accel_hash_find_entry(zend_accel_hash *accel_hash, char *key, zend_uint key_length)
 {
-	zend_ulong hash_value;
-	zend_ulong index;
-	zend_accel_hash_entry *entry;
-#ifndef ZEND_WIN32
-	TSRMLS_FETCH();
-#endif
-
-	hash_value = zend_inline_hash_func(key, key_length);
-#ifndef ZEND_WIN32
-	hash_value ^= ZCG(root_hash);
-#endif
-	index = hash_value % accel_hash->max_num_entries;
-
-	entry = accel_hash->hash_table[index];
-	while (entry) {
-		if (entry->hash_value == hash_value
-			&& entry->key_length == key_length
-			&& !memcmp(entry->key, key, key_length)) {
-			if (entry->indirect) {
-				return (zend_accel_hash_entry *) entry->data;
-			} else {
-				return entry;
-			}
-		}
-		entry = entry->next;
-	}
-	return NULL;
-}
-
-int zend_accel_hash_unlink(zend_accel_hash *accel_hash, char *key, zend_uint key_length)
-{
-	zend_ulong hash_value;
-    zend_ulong index;
-    zend_accel_hash_entry *entry, *last_entry=NULL;
-#ifndef ZEND_WIN32
-	TSRMLS_FETCH();
-#endif
-
-	hash_value = zend_inline_hash_func(key, key_length);
-#ifndef ZEND_WIN32
-	hash_value ^= ZCG(root_hash);
-#endif
-	index = hash_value % accel_hash->max_num_entries;
-
-	entry = accel_hash->hash_table[index];
-	while (entry) {
-		if (entry->hash_value == hash_value
-			&& entry->key_length == key_length
-			&& !memcmp(entry->key, key, key_length)) {
-			if (!entry->indirect) {
-				accel_hash->num_direct_entries--;
-			}
-			if (last_entry) {
-				last_entry->next = entry->next;
-			} else {
-				accel_hash->hash_table[index] = entry->next;
-			}
-			return SUCCESS;
-		}
-		last_entry = entry;
-		entry = entry->next;
-	}
-	return FAILURE;
+	return (zend_accel_hash_entry *)zend_accel_hash_find_ex(accel_hash, key, key_length, 0);
 }

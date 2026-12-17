@@ -1186,7 +1186,7 @@ static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_scr
 	 * exclusive lock) */
 	bucket = zend_accel_hash_find_entry(&ZCSG(hash), new_persistent_script->full_path, new_persistent_script->full_path_len + 1);
 	if (bucket) {
-		zend_persistent_script *existing_persistent_script = (zend_persistent_script *)bucket->data;
+		zend_persistent_script *existing_persistent_script = zend_accel_hash_entry_data(&ZCSG(hash), bucket);
 
 		if (!existing_persistent_script->corrupted) {
 			if (!ZCG(accel_directives).revalidate_path &&
@@ -1571,7 +1571,7 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type T
 			if (file_handle->opened_path &&
 			    (bucket = zend_accel_hash_find_entry(&ZCSG(hash), file_handle->opened_path, strlen(file_handle->opened_path) + 1)) != NULL) {
 
-				persistent_script = (zend_persistent_script *)bucket->data;
+				persistent_script = zend_accel_hash_entry_data(&ZCSG(hash), bucket);
 				if (!ZCG(accel_directives).revalidate_path &&
 				    !persistent_script->corrupted) {
 			    	SHM_UNPROTECT();
@@ -1940,7 +1940,7 @@ static int persistent_stream_open_function(const char *filename, zend_file_handl
 				if (resolved_path &&
 				    (bucket = zend_accel_hash_find_entry(&ZCSG(hash), resolved_path, strlen(resolved_path) + 1)) != NULL) {
 
-					persistent_script = (zend_persistent_script *)bucket->data;
+					persistent_script = zend_accel_hash_entry_data(&ZCSG(hash), bucket);
 					if (persistent_script && !persistent_script->corrupted) {
 						handle->opened_path = resolved_path;
 						handle->type = ZEND_HANDLE_FILENAME;
@@ -2069,7 +2069,7 @@ static char* persistent_zend_resolve_path(const char *filename, int filename_len
 		    if ((IS_ABSOLUTE_PATH(filename, filename_len) ||
 		         is_stream_path(filename)) &&
 			    (bucket = zend_accel_hash_find_entry(&ZCSG(hash), (char*)filename, filename_len + 1)) != NULL) {
-				persistent_script = (zend_persistent_script *)bucket->data;
+				persistent_script = zend_accel_hash_entry_data(&ZCSG(hash), bucket);
 				if (persistent_script && !persistent_script->corrupted) {
 					memcpy(ZCG(key), persistent_script->full_path, persistent_script->full_path_len + 1);
 					ZCG(key_len) = persistent_script->full_path_len;
@@ -2101,7 +2101,7 @@ static char* persistent_zend_resolve_path(const char *filename, int filename_len
 		    /* Check if requested file already cached (by real path) */
 			if (resolved_path &&
 			    (bucket = zend_accel_hash_find_entry(&ZCSG(hash), resolved_path, strlen(resolved_path) + 1)) != NULL) {
-				persistent_script = (zend_persistent_script *)bucket->data;
+				persistent_script = zend_accel_hash_entry_data(&ZCSG(hash), bucket);
 
 				if (persistent_script && !persistent_script->corrupted) {
 					if (key && !ZCG(accel_directives).revalidate_path) {
@@ -2212,8 +2212,8 @@ static void accel_activate(void)
 				if (ZCSG(include_paths).num_entries > 1) {
 					ZCSG(include_paths).num_entries = 1;
 					ZCSG(include_paths).num_direct_entries = 1;
-					memset(ZCSG(include_paths).hash_table, 0, sizeof(zend_accel_hash_entry*) * ZCSG(include_paths).max_num_entries);
-					ZCSG(include_paths).hash_table[zend_inline_hash_func(ZCSG(include_paths).hash_entries[0].key, ZCSG(include_paths).hash_entries[0].key_length) % ZCSG(include_paths).max_num_entries] = &ZCSG(include_paths).hash_entries[0];
+					memset(ZCSG(include_paths).hash_table, 0, sizeof(*ZCSG(include_paths).hash_table) * ZCSG(include_paths).max_num_entries);
+					ZCSG(include_paths).hash_table[zend_inline_hash_func(ZCSG(include_paths).hash_entries[0].key, ZCSG(include_paths).hash_entries[0].key_length) % ZCSG(include_paths).max_num_entries] = (zend_uintptr_t)&ZCSG(include_paths).hash_entries[0];
 				}
 
 #if (ZEND_EXTENSION_API_NO > PHP_5_3_X_API_NO) && !defined(ZTS)

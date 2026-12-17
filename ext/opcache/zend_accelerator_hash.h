@@ -23,6 +23,7 @@
 #define ZEND_ACCELERATOR_HASH_H
 
 #include "zend.h"
+#include "zend_atomic.h"
 
 /*
 	zend_accel_hash - is a hash table allocated in shared memory and
@@ -36,8 +37,12 @@
 	however, entries are still taken from the same 'hash_entries' array.
 	'key' and 'data' passed to zend_accel_hash_update() must be already
 	allocated in shared memory. Few keys may be resolved to the same data.
-	using 'indirect' entries, that point to other entries ('data' is actually
-	a pointer to another zend_accel_hash_entry).
+	using indirect entries, whose 'data' is the address of another entry of
+	the same hash. An entry is indirect exactly when its 'data' points into
+	'hash_entries' (direct data, scripts or include path keys, never does),
+	so the pointer and its kind are published together in one word, because
+	readers do not take the writer lock. Entries and scripts remain allocated
+	until restart.
 	zend_accel_hash_update() requires exclusive lock, however,
 	zend_accel_hash_find() does not.
 */
@@ -48,18 +53,68 @@ struct _zend_accel_hash_entry {
 	zend_ulong             hash_value;
 	char                  *key;
 	zend_uint              key_length;
+	/* Immutable after the entry is published, until zend_accel_hash_clean()
+	 * reuses all entries during an OPcache restart (when no readers remain). */
 	zend_accel_hash_entry *next;
-	void                  *data;
-	zend_bool              indirect;
+	/* Direct data, or the address of another entry of the same hash. */
+	zend_uintptr_t         data;
 };
 
 typedef struct _zend_accel_hash {
-	zend_accel_hash_entry **hash_table;
+	/* Bucket heads are entry addresses. */
+	zend_uintptr_t         *hash_table;
 	zend_accel_hash_entry  *hash_entries;
 	zend_uint               num_entries;
 	zend_uint               max_num_entries;
 	zend_uint               num_direct_entries;
 } zend_accel_hash;
+
+static zend_always_inline zend_accel_hash_entry *zend_accel_hash_load_entry(const zend_uintptr_t *ptr)
+{
+	return (zend_accel_hash_entry *)zend_atomic_load_acquire_uintptr(ptr);
+}
+
+static zend_always_inline void zend_accel_hash_store_entry(zend_uintptr_t *ptr, zend_accel_hash_entry *value)
+{
+	zend_atomic_store_release_uintptr(ptr, (zend_uintptr_t)value);
+}
+
+static zend_always_inline zend_uintptr_t zend_accel_hash_load_data(const zend_accel_hash_entry *entry)
+{
+	return zend_atomic_load_acquire_uintptr(&entry->data);
+}
+
+static zend_always_inline void zend_accel_hash_store_data(zend_accel_hash_entry *entry, zend_uintptr_t value)
+{
+	zend_atomic_store_release_uintptr(&entry->data, value);
+}
+
+/* 'data' of an indirect entry is an entry of the same hash. */
+static zend_always_inline zend_bool zend_accel_hash_is_indirect(const zend_accel_hash *accel_hash, zend_uintptr_t data)
+{
+	return data >= (zend_uintptr_t)accel_hash->hash_entries
+		&& data < (zend_uintptr_t)(accel_hash->hash_entries + accel_hash->max_num_entries);
+}
+
+/* An entry returned by find_entry() can become indirect before the caller
+ * uses it. Resolve each atomically loaded value, including newly formed chains. */
+static zend_always_inline void *zend_accel_hash_entry_data(const zend_accel_hash *accel_hash, const zend_accel_hash_entry *entry)
+{
+	while (1) {
+		zend_uintptr_t data = zend_accel_hash_load_data(entry);
+		if (!zend_accel_hash_is_indirect(accel_hash, data)) {
+			return (void *)data;
+		}
+		entry = (const zend_accel_hash_entry *)data;
+	}
+}
+
+/* Enumerators need the kind and data from the same snapshot. */
+static zend_always_inline void *zend_accel_hash_direct_data(const zend_accel_hash *accel_hash, const zend_accel_hash_entry *entry)
+{
+	zend_uintptr_t data = zend_accel_hash_load_data(entry);
+	return zend_accel_hash_is_indirect(accel_hash, data) ? NULL : (void *)data;
+}
 
 void zend_accel_hash_init(zend_accel_hash *accel_hash, zend_uint hash_size);
 void zend_accel_hash_clean(zend_accel_hash *accel_hash);
@@ -77,11 +132,6 @@ void* zend_accel_hash_find(
 		zend_uint               key_length);
 
 zend_accel_hash_entry* zend_accel_hash_find_entry(
-		zend_accel_hash        *accel_hash,
-		char                   *key,
-		zend_uint               key_length);
-
-int zend_accel_hash_unlink(
 		zend_accel_hash        *accel_hash,
 		char                   *key,
 		zend_uint               key_length);
