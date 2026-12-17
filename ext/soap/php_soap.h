@@ -109,6 +109,9 @@ struct _soapService {
 	int send_errors;
 };
 
+/* Maximum nesting accepted when resolving schema groups and types */
+#define SOAP_MAX_XML_DEPTH 2048
+
 #define SOAP_CLASS 1
 #define SOAP_FUNCTIONS 2
 #define SOAP_OBJECT 3
