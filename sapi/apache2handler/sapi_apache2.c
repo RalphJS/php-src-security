@@ -93,6 +93,7 @@ php_apache_sapi_ub_write(const char *str, uint str_length TSRMLS_DC)
 {
 	request_rec *r;
 	php_struct *ctx;
+	int status;
 
 	ctx = SG(server_context);
 	r = ctx->r;
@@ -100,7 +101,9 @@ php_apache_sapi_ub_write(const char *str, uint str_length TSRMLS_DC)
 	if (php_apache_request_interrupted(ctx)) {
 		return str_length;
 	}
-	if (ap_rwrite(str, str_length, r) < 0) {
+	status = ap_rwrite(str, str_length, r);
+	php_apache_resume_bailout(ctx);
+	if (status < 0) {
 		php_handle_aborted_connection();
 	}
 
@@ -239,6 +242,7 @@ php_apache_sapi_read_post(char *buf, uint count_bytes TSRMLS_DC)
 		buf += len;
 		len = count_bytes - tlen;
 	}
+	php_apache_resume_bailout(ctx);
 
 	return tlen;
 }
@@ -368,6 +372,7 @@ php_apache_sapi_flush(void *server_context)
 {
 	php_struct *ctx;
 	request_rec *r;
+	int status;
 	TSRMLS_FETCH();
 
 	ctx = server_context;
@@ -383,7 +388,9 @@ php_apache_sapi_flush(void *server_context)
 	r->status = SG(sapi_headers).http_response_code;
 	SG(headers_sent) = 1;
 
-	if (ap_rflush(r) < 0 || r->connection->aborted) {
+	status = ap_rflush(r);
+	php_apache_resume_bailout(ctx);
+	if (status < 0 || r->connection->aborted) {
 		php_handle_aborted_connection();
 	}
 }
@@ -684,6 +691,20 @@ static int php_handler(request_rec *r)
 	apr_bucket *bucket;
 	apr_status_t rv;
 	request_rec * volatile parent_req = NULL;
+	zend_vm_stack vm_stack = NULL;
+	void **vm_stack_top = NULL;
+	/* 5.6 keeps part of the state of the including script outside of execute_data */
+	struct {
+		zend_execute_data *current_execute_data;
+		zend_op_array *active_op_array;
+		zval **return_value_ptr_ptr;
+		zend_op **opline_ptr;
+		HashTable *active_symbol_table;
+		zend_class_entry *scope;
+		zend_class_entry *called_scope;
+		zval *This;
+		zend_bool in_execution;
+	} including = {0};
 	TSRMLS_FETCH();
 
 #define PHPAP_INI_OFF php_apache_ini_dtor(r, parent_req TSRMLS_CC);
@@ -697,7 +718,7 @@ static int php_handler(request_rec *r)
 					|| !(r->finfo.protection & APR_UEXECUTE))) {
 			return DECLINED;
 		}
-		if (php_apache_request_interrupted(ctx)
+		if (php_apache_request_interrupted(ctx) || ctx->bailout
 				|| ctx->state == PHP_APACHE_STARTING || !EG(active)
 				|| !php_apache_is_include(r, ctx)) {
 			return php_apache_defer_request(r, ctx);
@@ -766,6 +787,19 @@ static int php_handler(request_rec *r)
 
 if (ctx == NULL) {
 	EG(bailout) = NULL;
+} else {
+	/* An include runs inside the active request, whose VM stack is valid. */
+	vm_stack = EG(argument_stack);
+	vm_stack_top = vm_stack->top;
+	including.current_execute_data = EG(current_execute_data);
+	including.active_op_array = EG(active_op_array);
+	including.return_value_ptr_ptr = EG(return_value_ptr_ptr);
+	including.opline_ptr = EG(opline_ptr);
+	including.active_symbol_table = EG(active_symbol_table);
+	including.scope = EG(scope);
+	including.called_scope = EG(called_scope);
+	including.This = EG(This);
+	including.in_execution = EG(in_execution);
 }
 zend_try {
 
@@ -823,6 +857,23 @@ zend_try {
 			apr_psprintf(ctx->r->pool, "%" APR_SIZE_T_FMT, zend_memory_peak_usage(1 TSRMLS_CC)));
 	}
 
+} zend_catch {
+	if (parent_req && (EG(argument_stack) != vm_stack || vm_stack->top != vm_stack_top)) {
+		/* The request cannot continue after a bailout in a running include. */
+		ctx->bailout = 1;
+	} else if (parent_req) {
+		/* The including script continues, so restore what the bailout has reset,
+		 * and what zend_execute_scripts() did not restore before it. */
+		EG(current_execute_data) = including.current_execute_data;
+		EG(active_op_array) = including.active_op_array;
+		EG(return_value_ptr_ptr) = including.return_value_ptr_ptr;
+		EG(opline_ptr) = including.opline_ptr;
+		EG(active_symbol_table) = including.active_symbol_table;
+		EG(scope) = including.scope;
+		EG(called_scope) = including.called_scope;
+		EG(This) = including.This;
+		EG(in_execution) = including.in_execution;
+	}
 } zend_end_try();
 
 	if (!parent_req) {
