@@ -2077,6 +2077,23 @@ static void* schema_find_by_ref(HashTable *ht, char *ref)
 	return NULL;
 }
 
+#define SCHEMA_FIXUP_KEY(p) ((ulong)(zend_uintptr_t)(p))
+
+static int schema_fixup_in_progress(sdlCtx *ctx, void *p)
+{
+	return zend_hash_index_exists(&ctx->fixupInProgress, SCHEMA_FIXUP_KEY(p));
+}
+
+static void schema_fixup_enter(sdlCtx *ctx, void *p)
+{
+	zend_hash_index_update(&ctx->fixupInProgress, SCHEMA_FIXUP_KEY(p), &p, sizeof(void *), NULL);
+}
+
+static void schema_fixup_leave(sdlCtx *ctx, void *p)
+{
+	zend_hash_index_del(&ctx->fixupInProgress, SCHEMA_FIXUP_KEY(p));
+}
+
 static void schema_attribute_fixup(sdlCtx *ctx, sdlAttributePtr attr)
 {
 	sdlAttributePtr *tmp;
@@ -2085,7 +2102,12 @@ static void schema_attribute_fixup(sdlCtx *ctx, sdlAttributePtr attr)
 		if (ctx->attributes != NULL) {
 			tmp = (sdlAttributePtr*)schema_find_by_ref(ctx->attributes, attr->ref);
 			if (tmp) {
+				if (schema_fixup_in_progress(ctx, *tmp)) {
+					soap_error1(E_ERROR, "Parsing Schema: recursive attribute 'ref' attribute '%s'", attr->ref);
+				}
+				schema_fixup_enter(ctx, *tmp);
 				schema_attribute_fixup(ctx, *tmp);
+				schema_fixup_leave(ctx, *tmp);
 				if ((*tmp)->name != NULL && attr->name == NULL) {
 					attr->name = estrdup((*tmp)->name);
 				}
@@ -2292,6 +2314,8 @@ void schema_pass2(sdlCtx *ctx)
 	sdlAttributePtr *attr;
 	sdlTypePtr *type;
 
+	zend_hash_init(&ctx->fixupInProgress, 0, NULL, NULL, 0);
+
 	if (ctx->attributes) {
 		zend_hash_internal_pointer_reset(ctx->attributes);
 		while (zend_hash_get_current_data(ctx->attributes,(void**)&attr) == SUCCESS) {
@@ -2335,6 +2359,8 @@ void schema_pass2(sdlCtx *ctx)
 		zend_hash_destroy(ctx->attributeGroups);
 		efree(ctx->attributeGroups);
 	}
+
+	zend_hash_destroy(&ctx->fixupInProgress);
 }
 
 void delete_model(void *handle)
