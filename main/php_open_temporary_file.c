@@ -19,6 +19,7 @@
 /* $Id$ */
 
 #include "php.h"
+#include "php_open_temporary_file.h"
 
 #include <errno.h>
 #include <sys/types.h>
@@ -57,6 +58,8 @@
 #define P_tmpdir ""
 #endif
 
+static void php_track_temporary_file(const char *path);
+
 /* {{{ php_do_open_temporary_file */
 
 /* Loosely based on a tempnam() implementation by UCLA */
@@ -94,7 +97,7 @@
  * SUCH DAMAGE.
  */
 
-static int php_do_open_temporary_file(const char *path, const char *pfx, char **opened_path_p TSRMLS_DC)
+static int php_do_open_temporary_file(const char *path, const char *pfx, char **opened_path_p, int track TSRMLS_DC)
 {
 	char *trailing_slash;
 	char *opened_path;
@@ -164,6 +167,12 @@ static int php_do_open_temporary_file(const char *path, const char *pfx, char **
 		fd = VCWD_OPEN(opened_path, open_flags);
 	}
 #endif
+
+	/* Track the file right after creating it: the caller allocates after this,
+	 * and the hard memory limit can end the process there */
+	if (fd != -1 && opened_path_p && track) {
+		php_track_temporary_file(opened_path);
+	}
 
 	if (fd == -1 || !opened_path_p) {
 		efree(opened_path);
@@ -272,7 +281,7 @@ PHPAPI const char* php_get_temporary_directory(TSRMLS_D)
  * This function should do its best to return a file pointer to a newly created
  * unique file, on every platform.
  */
-PHPAPI int php_open_temporary_fd_ex(const char *dir, const char *pfx, char **opened_path_p, zend_bool open_basedir_check TSRMLS_DC)
+static int php_open_temporary_fd_int(const char *dir, const char *pfx, char **opened_path_p, zend_bool open_basedir_check, int track TSRMLS_DC)
 {
 	int fd;
 	const char *temp_dir;
@@ -289,19 +298,31 @@ def_tmp:
 		temp_dir = php_get_temporary_directory(TSRMLS_C);
 
 		if (temp_dir && *temp_dir != '\0' && (!open_basedir_check || !php_check_open_basedir(temp_dir TSRMLS_CC))) {
-			return php_do_open_temporary_file(temp_dir, pfx, opened_path_p TSRMLS_CC);
+			return php_do_open_temporary_file(temp_dir, pfx, opened_path_p, track TSRMLS_CC);
 		} else {
 			return -1;
 		}
 	}
 
 	/* Try the directory given as parameter. */
-	fd = php_do_open_temporary_file(dir, pfx, opened_path_p TSRMLS_CC);
+	fd = php_do_open_temporary_file(dir, pfx, opened_path_p, track TSRMLS_CC);
 	if (fd == -1) {
 		/* Use default temporary directory. */
 		goto def_tmp;
 	}
 	return fd;
+}
+
+PHPAPI int php_open_temporary_fd_ex(const char *dir, const char *pfx, char **opened_path_p, zend_bool open_basedir_check TSRMLS_DC)
+{
+	return php_open_temporary_fd_int(dir, pfx, opened_path_p, open_basedir_check, 0 TSRMLS_CC);
+}
+
+/* Same as php_open_temporary_fd_ex(), and the file is removed on a hard exit
+ * until php_untrack_temporary_file() is called with the returned path */
+PHPAPI int php_open_temporary_fd_tracked(const char *dir, const char *pfx, char **opened_path_p, zend_bool open_basedir_check TSRMLS_DC)
+{
+	return php_open_temporary_fd_int(dir, pfx, opened_path_p, open_basedir_check, 1 TSRMLS_CC);
 }
 
 PHPAPI int php_open_temporary_fd(const char *dir, const char *pfx, char **opened_path_p TSRMLS_DC)
@@ -324,6 +345,114 @@ PHPAPI FILE *php_open_temporary_file(const char *dir, const char *pfx, char **op
 	}
 
 	return fp;
+}
+/* }}} */
+
+/* {{{ Temporary files that a hard exit would otherwise leave behind
+ *
+ * zend_mm_safe_error_ex() ends the process with _exit() on the hard memory
+ * limit, which skips php_request_shutdown(): uploaded files and the spill
+ * files of temporary streams would stay on disk. They are tracked here and
+ * removed from the zend_on_hard_exit hook. */
+typedef struct _php_tracked_temporary_file {
+	struct _php_tracked_temporary_file *next;
+	char path[1];
+} php_tracked_temporary_file;
+
+/* Each change is a single pointer store, so the list is consistent at any
+ * point where the hard exit can interrupt it */
+static php_tracked_temporary_file *tracked_temporary_files;
+
+#ifdef ZTS
+/* _exit() ends every thread, so ZTS keeps one process-wide list under a mutex.
+ * The hard exit never runs from a signal handler in 5.6, and nothing under
+ * the mutex allocates through ZendMM. */
+static MUTEX_T tracked_temporary_files_mutex;
+# define TRACKED_TEMPORARY_FILES_LOCK() tsrm_mutex_lock(tracked_temporary_files_mutex)
+# define TRACKED_TEMPORARY_FILES_UNLOCK() tsrm_mutex_unlock(tracked_temporary_files_mutex)
+#else
+# define TRACKED_TEMPORARY_FILES_LOCK()
+# define TRACKED_TEMPORARY_FILES_UNLOCK()
+#endif
+
+/* The compiler must not link a file before filling it, nor free it before unlinking it */
+#if defined(__GNUC__)
+# define TRACKED_TEMPORARY_FILES_BARRIER() __asm__ __volatile__("" ::: "memory")
+#else
+# define TRACKED_TEMPORARY_FILES_BARRIER()
+#endif
+
+/* Uses malloc(), not emalloc(), which can hit the hard memory limit before the
+ * file is tracked, nor pemalloc(), which bails out when malloc() fails. Tracking
+ * is best effort: request shutdown still removes the file as before. */
+static void php_track_temporary_file(const char *path)
+{
+	size_t len = strlen(path);
+	php_tracked_temporary_file *file = malloc(XtOffsetOf(php_tracked_temporary_file, path) + len + 1);
+
+	if (!file) {
+		return;
+	}
+	memcpy(file->path, path, len + 1);
+	TRACKED_TEMPORARY_FILES_LOCK();
+	file->next = tracked_temporary_files;
+	TRACKED_TEMPORARY_FILES_BARRIER();
+	tracked_temporary_files = file;
+	TRACKED_TEMPORARY_FILES_UNLOCK();
+}
+
+PHPAPI void php_untrack_temporary_file(const char *path)
+{
+	php_tracked_temporary_file **link, *file;
+
+	if (!path) {
+		return;
+	}
+	TRACKED_TEMPORARY_FILES_LOCK();
+	for (link = &tracked_temporary_files; (file = *link); link = &file->next) {
+		if (strcmp(file->path, path) == 0) {
+			*link = file->next;
+			TRACKED_TEMPORARY_FILES_BARRIER();
+			free(file);
+			break;
+		}
+	}
+	TRACKED_TEMPORARY_FILES_UNLOCK();
+}
+
+/* Runs right before _exit(), must not allocate */
+static void php_unlink_tracked_temporary_files(void)
+{
+	php_tracked_temporary_file *file;
+
+	/* Under ZTS the mutex is not released before _exit(), so another thread
+	 * leaves at most the one file it creates meanwhile */
+	TRACKED_TEMPORARY_FILES_LOCK();
+	for (file = tracked_temporary_files; file; file = file->next) {
+		unlink(file->path);
+	}
+}
+
+void php_startup_tracked_temporary_files(void)
+{
+#ifdef ZTS
+	tracked_temporary_files_mutex = tsrm_mutex_alloc();
+#endif
+	zend_on_hard_exit = php_unlink_tracked_temporary_files;
+}
+
+void php_shutdown_tracked_temporary_files(void)
+{
+	zend_on_hard_exit = NULL;
+	while (tracked_temporary_files) {
+		php_tracked_temporary_file *file = tracked_temporary_files;
+
+		tracked_temporary_files = file->next;
+		free(file);
+	}
+#ifdef ZTS
+	tsrm_mutex_free(tracked_temporary_files_mutex);
+#endif
 }
 /* }}} */
 
